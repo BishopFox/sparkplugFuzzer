@@ -1,0 +1,4 @@
+# Code owners for sparkplugFuzzer.
+# These owners are requested for review on every pull request and must
+# approve changes to satisfy the "require code owner review" branch rule.
+* @BishopFox/bf-consultants

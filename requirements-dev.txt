@@ -1,0 +1,4 @@
+# Development dependencies for the test suite under tests/.
+# Runtime deps (paho-mqtt, protobuf) live in requirements.txt and are
+# installed by `python3 sparkplug-fuzzer.py --setup`.
+pytest>=8.0

@@ -1,0 +1,16 @@
+output.txt
+sparkplug_fuzz.json
+sparkplug_fuzz.jsonl
+fuzzer.7z
+blog-post-outline.md
+CLAUDE.md
+SIDEQUESTS.md
+PLAN.md
+__pycache__/
+.claude/
+.pytest_cache/
+tahu/
+sparkplug_b.py
+array_packer.py
+sparkplug_b_pb2.py
+sparkplug_b.proto

@@ -1,0 +1,2 @@
+Pillow>=10.0
+pyyaml>=6.0   # optional — only needed if --engagement-yaml is used

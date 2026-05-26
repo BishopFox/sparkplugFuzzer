@@ -1,0 +1,41 @@
+# Example engagement metadata + finding overrides for sparkplug-report.
+# Copy to engagement.yaml and edit per-engagement. All keys are optional;
+# an empty file is a no-op.
+
+engagement: "Example Engagement Q2 2026"
+target_label: "Production broker, lab subnet 10.0.0.0/8"
+
+# Optional device-info override (fills the Device line in the info block).
+# The fuzzer's JSONL doesn't capture device identity directly, so this is
+# usually populated from external recon (SNMP walk, banner grab, the
+# engagement's known-asset list, etc.).
+device_override:
+    model: "Inductive Automation Ignition Edge 8.1.32"
+    firmware: "8.1.32-RC2"
+    mac: "00:11:22:33:44:55"
+
+network_override:
+    services: "MQTT/1883 (no TLS observed)"
+
+# Per-finding overrides + additions.
+findings:
+    # ---- Override an auto-classified rule (match by rule_id) ----
+    # Useful when the default severity needs to escalate for this target.
+    - rule: AUTH_ANON_CONNECT_ACCEPTED
+      severity: medium
+      title: "Anonymous CONNECT accepted on production broker"
+      body: >
+        On a production-facing broker, anonymous CONNECT acceptance is a real
+        finding. Disable anonymous_auth in mosquitto.conf or equivalent in
+        EMQX/HiveMQ; require client certificates or username/password.
+
+    # ---- Add a manually-discovered finding ----
+    - severity: high
+      title: "Stored XSS via metric name in Sparkplug B host UI"
+      body: >
+        The Sparkplug host application rendered NBIRTH metric names without
+        HTML escaping; injected '<script>alert(1)</script>' as a metric name
+        and the dashboard executed it on next page load. Affects all clients
+        viewing the namespace.
+      evidence: "STRING-0042 in sparkplug_fuzz.jsonl; screenshot in deliverable folder"
+      rule_id: host-ui-xss-001
