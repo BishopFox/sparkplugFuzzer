@@ -10,13 +10,13 @@ from the Eclipse Tahu project and copied into the working directory:
 
 Eclipse Tahu
 Copyright (c) 2012, 2018 Cirrus Link Solutions and others
-Licensed under the Apache License, Version 2.0 (the "License");
-https://www.apache.org/licenses/LICENSE-2.0
+Licensed under the Eclipse Public License 2.0 (the "License");
+https://www.eclipse.org/legal/epl-2.0/
 https://github.com/eclipse/tahu
 
 The compiled Protocol Buffers bindings (`sparkplug_b_pb2.py`) are
 generated locally from `sparkplug_b.proto`, also distributed by Eclipse
-Tahu under the Apache License, Version 2.0.
+Tahu under the Eclipse Public License 2.0.
 
 Neither the Eclipse Tahu source files nor the compiled bindings are
 redistributed in this repository.
