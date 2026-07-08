@@ -407,6 +407,11 @@ def _build_topic(group, msg_type, node, device=None):
     return topic
 
 
+# Seconds to keep listening after issuing rebirth NCMDs, to capture the
+# resulting NBIRTH/DBIRTH republishes (edge nodes typically rebirth in <1s).
+REBIRTH_SETTLE_SECONDS = 3
+
+
 # ---------------------------------------------------------------------------
 # FuzzLogger — dual-output structured logging
 # ---------------------------------------------------------------------------
@@ -939,7 +944,7 @@ def fuzz_boundary_values(group, node, device):
                 raw_metric = {
                     "name": "fuzz/boundary/{}".format(type_name),
                     "datatype": type_code,
-                    proto_field: val if not isinstance(val, float) or not math.isnan(val) else val,
+                    proto_field: val,
                 }
                 # Use raw payload to bypass type checking
                 payload_bytes = PayloadBuilder.raw_payload(
@@ -948,9 +953,10 @@ def fuzz_boundary_values(group, node, device):
                 )
                 topic = _build_topic(group, "DDATA", node, device)
                 yield (topic, payload_bytes, desc)
-            except Exception as e:
-                # If protobuf rejects the value, log and skip
-                pass
+            except Exception as _e:
+                # If protobuf rejects the value, log the skip like every
+                # sibling generator (visible at -vv) rather than swallow it.
+                _gen_skip(_e)
 
         # Also test via NDATA (node-level)
         for val in boundaries[:3]:  # subset for NDATA to avoid duplication
@@ -1736,12 +1742,15 @@ def fuzz_dataset_inconsistencies(group, node, device):
             row = ds.rows.add()
             for val in row_data:
                 elem = row.elements.add()
-                if isinstance(val, int):
+                # bool must precede int: bool subclasses int, so the int
+                # branch would otherwise swallow boolean cells and emit an
+                # invalid (int-typed) DataSet element.
+                if isinstance(val, bool):
+                    elem.boolean_value = val
+                elif isinstance(val, int):
                     elem.int_value = val
                 elif isinstance(val, float):
                     elem.float_value = val
-                elif isinstance(val, bool):
-                    elem.boolean_value = val
                 elif isinstance(val, str):
                     elem.string_value = val
         return bytearray(payload.SerializeToString())
@@ -2077,6 +2086,17 @@ class SparkplugFuzzer:
         self.discovery_time = args.discovery_time
         self.delay = args.delay
         self.probe_anon_write = getattr(args, "probe_anon_write", False)
+        self.request_rebirth = getattr(args, "request_rebirth", False)
+
+        # Resolve --topology-diagram to an output path (args.output_dir is
+        # already absolute by the time the fuzzer is constructed).
+        td = getattr(args, "topology_diagram", None)
+        if td == "__DEFAULT__":
+            self.topology_path = os.path.join(args.output_dir, "topology.mmd")
+        elif td:
+            self.topology_path = td if os.path.isabs(td) else os.path.join(args.output_dir, td)
+        else:
+            self.topology_path = None
 
         self.logger = FuzzLogger(args.log_file, args.verbose)
         self.tracker = DeviceTracker(self.logger)
@@ -2085,6 +2105,10 @@ class SparkplugFuzzer:
         self._connected = threading.Event()
         self._initial_connect = True
         self._own_topics = set()
+        # Anon-write probe: detect redelivery of our probe publish back to our
+        # own spBv1.0/# subscription (proof of accept+forward, unlike a PUBACK).
+        self._authprobe_topic = None
+        self._authprobe_seen = threading.Event()
 
         # Auth posture, populated during connect/discovery
         self.auth_provided = bool(self.username)
@@ -2144,7 +2168,9 @@ class SparkplugFuzzer:
                 "note": "Broker accepted CONNECT without username/password",
             })
         else:
-            self.auth_assessment["anon_connect_accepted"] = False
+            # Credentials were supplied, so anonymous CONNECT was never
+            # exercised — don't imply the broker rejects it.
+            self.auth_assessment["anon_connect_accepted"] = "not tested"
         self.logger.log_event("CONNECTED", {
             "host": self.host, "port": self.port,
             "auth_provided": self.auth_provided,
@@ -2169,6 +2195,12 @@ class SparkplugFuzzer:
         self._connected.set()
 
     def _on_message(self, client, userdata, msg):
+        # Anon-write probe echo: the broker redelivered our probe publish,
+        # proving it was accepted + forwarded. Consume it here so it doesn't
+        # pollute the discovered-device tracker.
+        if self._authprobe_topic and msg.topic == self._authprobe_topic:
+            self._authprobe_seen.set()
+            return
         # Filter out self-echo (our own fuzz messages reflected back)
         if msg.topic in self._own_topics:
             return
@@ -2221,6 +2253,34 @@ class SparkplugFuzzer:
                 "Failed to connect to {}:{} within 10s "
                 "(check host/port/credentials)".format(self.host, self.port))
 
+    def _request_rebirths(self, node_set):
+        """Publish an NCMD Rebirth to each discovered node.
+
+        A Sparkplug host requests a rebirth by writing `Node Control/Rebirth`
+        = true to `spBv1.0/<group>/NCMD/<node>`; a well-behaved edge node then
+        re-publishes its NBIRTH and all DBIRTHs. This recovers metric
+        definitions the fuzzer would otherwise miss when it joins after the
+        node's (non-retained) birth.
+        """
+        if not node_set:
+            return
+        print("Requesting rebirth from {} discovered node(s)...".format(len(node_set)))
+        for (group, node) in sorted(node_set):
+            try:
+                payload = sparkplug.getCmdPayload()
+                addMetric(payload, "Node Control/Rebirth", None,
+                          MetricDataType.Boolean, True)
+                topic = _build_topic(group, "NCMD", node)
+                # Filter our own NCMD echo so it doesn't register as node traffic.
+                self._own_topics.add(topic)
+                self.client.publish(topic, bytearray(payload.SerializeToString()),
+                                    qos=0, retain=False)
+                self.logger.log_event("REBIRTH_REQUEST", {
+                    "group": group, "node": node, "topic": topic})
+            except Exception as e:
+                self.logger.log_event("REBIRTH_REQUEST_ERROR", {
+                    "group": group, "node": node, "error": str(e)})
+
     def discover(self):
         """Run discovery phase: listen for existing Sparkplug traffic."""
         self._discovery_rx_at_start = self.logger._rx_count
@@ -2231,6 +2291,16 @@ class SparkplugFuzzer:
         })
         print("Discovering network for {} seconds...".format(self.discovery_time))
         time.sleep(self.discovery_time)
+
+        # Optional active step: ask discovered nodes to rebirth so we capture
+        # the full NBIRTH/DBIRTH metric definitions. Sparkplug births are not
+        # retained, so any node born before we connected is otherwise only
+        # known through subsequent DATA (no metric definitions).
+        if self.request_rebirth:
+            node_set = set(self.tracker.nodes.keys()) | {
+                (g, n) for (g, n, _d) in self.tracker.devices}
+            self._request_rebirths(node_set)
+            time.sleep(REBIRTH_SETTLE_SECONDS)
 
         targets = self.tracker.get_discovered_targets()
         self._discovery_rx_at_end = self.logger._rx_count
@@ -2270,7 +2340,8 @@ class SparkplugFuzzer:
             # Connected anonymously but heard no traffic — inconclusive
             self.auth_assessment["anon_subscribe_accepted"] = "inconclusive"
         else:
-            self.auth_assessment["anon_subscribe_accepted"] = False
+            # Credentials supplied — anonymous SUBSCRIBE was never exercised.
+            self.auth_assessment["anon_subscribe_accepted"] = "not tested"
 
         # Build the unauth-endpoint list: every entity discovered during a
         # session where no credentials were supplied is, by definition,
@@ -2285,8 +2356,12 @@ class SparkplugFuzzer:
                 unauth.append({"kind": "host_app", "host_id": host_id, "status": status})
         self.auth_assessment["unauth_endpoints"] = unauth
 
-        # Optional active probe — single QoS=1 publish to a probe topic the
-        # broker is unlikely to forward. PUBACK absence = ACL deny / disconnect.
+        # Optional active probe — single QoS=1 publish to a probe topic that
+        # our own spBv1.0/# subscription already covers. A PUBACK alone is NOT
+        # proof of acceptance: brokers PUBACK a QoS=1 message even when an ACL
+        # denies it (the PUBACK acknowledges receipt, not authorization). So we
+        # confirm acceptance by waiting for the broker to REDELIVER the message
+        # back to us — only an accepted-and-forwarded publish does that.
         if self.probe_anon_write and not self.auth_provided:
             probe_topic = "spBv1.0/{}/NDATA/{}".format(
                 self.group_id, self.node_id + "_authprobe")
@@ -2294,15 +2369,30 @@ class SparkplugFuzzer:
                 timestamp=int(time.time() * 1000),
                 raw_metrics=[{"name": "auth/probe", "datatype": 11,
                               "boolean_value": True}])
+            self._authprobe_topic = probe_topic
+            self._authprobe_seen.clear()
             try:
                 info = self.client.publish(probe_topic, bytes(probe_payload),
                                            qos=1, retain=False)
                 info.wait_for_publish(timeout=5)
-                self.auth_assessment["anon_publish_accepted"] = bool(
-                    info.is_published())
+                puback = bool(info.is_published())
+                # Authorization is confirmed only by redelivery, not the PUBACK.
+                accepted = self._authprobe_seen.wait(timeout=3)
+                self.auth_assessment["anon_publish_accepted"] = accepted
+                self.logger.log_event("AUTH_PROBE_RESULT", {
+                    "topic": probe_topic,
+                    "puback_received": puback,
+                    "redelivered": accepted,
+                    "accepted": accepted,
+                    "note": ("accepted+forwarded (redelivered)" if accepted
+                             else "no redelivery — ACL deny or broker did not "
+                                  "forward (PUBACK alone is not acceptance)"),
+                })
             except Exception as e:
                 self.auth_assessment["anon_publish_accepted"] = False
                 self.logger.log_event("AUTH_PROBE_ERROR", {"error": str(e)})
+            finally:
+                self._authprobe_topic = None
 
         self.logger.log_event("AUTH_ASSESSMENT", self.auth_assessment)
         self._print_auth_assessment()
@@ -2463,6 +2553,93 @@ class SparkplugFuzzer:
 
         self.logger.log_event("TARGETED_COMPLETE", {"target_count": len(targets)})
 
+    def write_topology_diagram(self):
+        """Write a Mermaid diagram of the discovered Sparkplug topology.
+
+        Renders broker -> group -> edge node -> device from what discovery
+        captured, plus any host applications and the fuzzer's own injection
+        node. Discovered nodes/devices are marked as fuzzed (targeted fuzzing
+        exercises every discovered entity).
+        """
+        t = self.tracker
+
+        def lbl(s):
+            # Make text safe inside a Mermaid ["..."] label.
+            return (str(s).replace('"', "'").replace("[", "(").replace("]", ")")
+                    .replace("<", "").replace(">", ""))
+
+        ids = {}
+
+        def nid(prefix, key):
+            if key not in ids:
+                ids[key] = "{}{}".format(prefix, len(ids))
+            return ids[key]
+
+        groups = set(getattr(t, "groups", set()))
+        groups |= {g for (g, _n) in t.nodes}
+        groups |= {g for (g, _n, _d) in t.devices}
+
+        lines = ["graph TD"]
+        lines.append('    broker["MQTT broker<br/>{}:{}"]'.format(
+            lbl(self.host), self.port))
+        lines.append("    classDef fuzzed fill:#f8d7da,stroke:#b02a37,color:#000;")
+        lines.append("    classDef hostapp fill:#cfe2ff,stroke:#084298,color:#000;")
+        lines.append("    classDef inject fill:#fff3cd,stroke:#997404,color:#000;")
+
+        fuzzed_ids = []
+        for g in sorted(groups):
+            gid = nid("g", ("group", g))
+            lines.append('    broker --> {}["group: {}"]'.format(gid, lbl(g)))
+            for (ng, nn), info in sorted(t.nodes.items()):
+                if ng != g:
+                    continue
+                nidn = nid("n", ("node", ng, nn))
+                born = "born" if info.get("born") else "seen"
+                lines.append('    {} --> {}["node: {}<br/>{} · {} metrics"]'.format(
+                    gid, nidn, lbl(nn), born, len(info.get("metrics", []))))
+                fuzzed_ids.append(nidn)
+                for (dg, dn, dd), dinfo in sorted(t.devices.items()):
+                    if dg != g or dn != nn:
+                        continue
+                    didn = nid("d", ("device", dg, dn, dd))
+                    lines.append('    {} --> {}["device: {}<br/>{} metrics"]'.format(
+                        nidn, didn, lbl(dd), len(dinfo.get("metrics", []))))
+                    fuzzed_ids.append(didn)
+
+        host_ids = []
+        for host_id, status in sorted(getattr(t, "host_apps", {}).items()):
+            hidn = nid("h", ("host", host_id))
+            lines.append('    broker --> {}["host app: {}<br/>{}"]'.format(
+                hidn, lbl(host_id), lbl(status)))
+            host_ids.append(hidn)
+
+        # The fuzzer's own injection node (category fuzzing publishes here).
+        inj = nid("inj", ("inject",))
+        lines.append('    broker --> {}["fuzzer inject:<br/>{}/{}/{}"]'.format(
+            inj, lbl(self.group_id), lbl(self.node_id), lbl(self.device_id)))
+
+        if fuzzed_ids:
+            lines.append("    class {} fuzzed;".format(",".join(fuzzed_ids)))
+        if host_ids:
+            lines.append("    class {} hostapp;".format(",".join(host_ids)))
+        lines.append("    class {} inject;".format(inj))
+
+        content = "\n".join(lines) + "\n"
+        try:
+            with open(self.topology_path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            print("Topology diagram: {}".format(self.topology_path))
+            self.logger.log_event("TOPOLOGY_DIAGRAM_WRITTEN", {
+                "path": self.topology_path,
+                "groups": len(groups),
+                "nodes": len(t.nodes),
+                "devices": len(t.devices),
+                "host_apps": len(getattr(t, "host_apps", {})),
+            })
+        except OSError as e:
+            print("Could not write topology diagram: {}".format(e))
+            self.logger.log_event("TOPOLOGY_DIAGRAM_ERROR", {"error": str(e)})
+
     def run(self):
         """Main execution flow."""
         print("=" * 60)
@@ -2516,6 +2693,9 @@ class SparkplugFuzzer:
             print("  {}: {}".format(cat, count))
         self._print_auth_assessment()
         print("Log file: {}".format(self.logger.log_file_path))
+
+        if self.topology_path:
+            self.write_topology_diagram()
 
         self.logger.log_event("FUZZING_COMPLETE", summary)
         self.client.disconnect()
@@ -2600,6 +2780,12 @@ Monitor traffic:
                         help="During discovery, send one QoS=1 probe publish "
                              "to confirm whether the broker accepts "
                              "unauthenticated PUBLISH (default: off)")
+    parser.add_argument("--request-rebirth", action="store_true",
+                        help="After the passive listen window, publish an NCMD "
+                             "Rebirth to each discovered node so it re-sends its "
+                             "(non-retained) NBIRTH/DBIRTH. Captures full "
+                             "node/device metrics missed when the fuzzer joins "
+                             "after a birth. ACTIVE step — off by default.")
     parser.add_argument("--setup", action="store_true",
                         help="Install dependencies and set up Sparkplug B modules, then exit")
     parser.add_argument("--tahu-path", default=None,
@@ -2613,6 +2799,13 @@ Monitor traffic:
                              "STRING_FUZZ_VALUES — does not replace them. Use for "
                              "Shellshock, Log4j JNDI, custom regex-bypass corpora, "
                              "etc. Max 10 MB / 10,000 payloads.")
+    parser.add_argument("--topology-diagram", nargs="?", const="__DEFAULT__",
+                        default=None, metavar="FILE",
+                        help="After the run, write a Mermaid diagram of the "
+                             "discovered Sparkplug topology (broker -> group -> "
+                             "node -> device), marking fuzzed entities. Bare "
+                             "flag writes topology.mmd in the output dir; give a "
+                             "path to override (relative paths land in the output dir).")
 
     return parser.parse_args()
 
